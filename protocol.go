@@ -259,11 +259,54 @@ func tooLong() []byte {
 	return failure(nil, codeInvalidRequest, "the message is longer than this server reads")
 }
 
+// lifecycle is where one connection stands in the handshake.
+//
+// It belongs to a connection rather than to the Server, and that is the whole
+// of the design: a Server answers every client that reaches it, so a flag on it
+// would let the first client's initialize open the session of the second. Local
+// holds one for the life of the stream it is serving. The HTTP transport passes
+// none, because a request there is one message with no connection behind it --
+// what state it could keep is a session, and this transport has none to keep it
+// in.
+type lifecycle struct{ initialized bool }
+
+// admit reports whether a message may be acted on in this state, and what to
+// say when it may not.
+//
+// ping and the notifications are admitted throughout: a ping is how a client
+// finds out whether anything is there at all, and nobody is waiting for the
+// answer to a notification.
+func (l *lifecycle) admit(method string) (string, bool) {
+	switch {
+	case method == "initialize":
+		if l.initialized {
+			// The two ends disagree about everything that came between: to the
+			// client the session begins now, and to this server it began
+			// earlier and has answers outstanding.
+			return "this connection is already initialized", false
+		}
+	case method == "ping", isNotification(method):
+	case !l.initialized:
+		return "this connection is not initialized: send initialize first", false
+	}
+	return "", true
+}
+
 // Handle answers one JSON-RPC message.
 //
 // It returns nil for a notification -- a message with no id, which the protocol
 // says gets no answer. Sending one anyway is what makes a client hang up.
+//
+// The handshake is not enforced here, because a caller holding a Server has no
+// connection: the state belongs to one, and the transport that has a connection
+// is the one that keeps it.
 func (s *Server) Handle(ctx context.Context, subject security.Subject, body []byte) []byte {
+	return s.handle(ctx, subject, body, nil)
+}
+
+// handle answers one message, in the state the connection is in. A nil state is
+// a caller with no connection, and nothing about the handshake is asked of it.
+func (s *Server) handle(ctx context.Context, subject security.Subject, body []byte, state *lifecycle) []byte {
 	req, ok := parse(body)
 	if !ok {
 		// Bytes that are not JSON and JSON that is not an object are different
@@ -332,6 +375,14 @@ func (s *Server) Handle(ctx context.Context, subject security.Subject, body []by
 	// it. What the client then gets back is a complaint about the parameter that
 	// went missing rather than about the parameters it did send, which points
 	// whoever is reading at the one part of the message that was fine.
+	if state != nil {
+		// Before the parameters, because a message the connection is in no
+		// state to act on will not be acted on however well formed it is.
+		if problem, ok := state.admit(req.Method); !ok {
+			return refuse(codeInvalidRequest, problem)
+		}
+	}
+
 	switch shapeOfParams(req.Params) {
 	case paramsNone, paramsByName:
 	case paramsByPosition:
@@ -343,7 +394,20 @@ func (s *Server) Handle(ctx context.Context, subject security.Subject, body []by
 
 	switch req.Method {
 	case "initialize":
+		if problem := initializeProblem(req.Params); problem != "" {
+			return refuse(codeInvalidParams, problem)
+		}
+		if state != nil && len(req.ID) != 0 {
+			// On the answer, not on the message: the handshake is complete when
+			// the client has been told what it is speaking to, and a message
+			// nobody was waiting for received none.
+			state.initialized = true
+		}
 		return answer(map[string]any{
+			// The one revision this server speaks, whatever was asked for. A
+			// server that echoes the client's version has agreed to a revision
+			// it cannot hold up, and the disagreement then surfaces as a member
+			// that is missing rather than as a version that was refused.
 			"protocolVersion": Version,
 			"serverInfo":      map[string]any{"name": s.Name, "version": s.Version},
 			"instructions":    s.Instructions,
@@ -494,6 +558,34 @@ func (s *Server) Handle(ctx context.Context, subject security.Subject, body []by
 		}
 		return failure(req.ID, codeMethodNotFound, "this server does not implement "+req.Method)
 	}
+}
+
+// initializeProblem reports what is wrong with the parameters of a handshake,
+// or the empty string if nothing is.
+//
+// initialize is the one message whose parameters decide how the rest of the
+// session is read, and a handshake answered without them leaves the client
+// holding a session it believes was negotiated. Nothing reports that: the
+// disagreement surfaces later, at the first message that depends on the
+// agreement, which is a long way from the message that was wrong.
+//
+// The two structures are checked for being structures and no further. What a
+// client declares inside them is the client's to declare, and refusing a member
+// this revision does not name would refuse the revision after it.
+func initializeProblem(params json.RawMessage) string {
+	fields := members(params)
+	if fields == nil {
+		return "initialize takes parameters: the revision being spoken is named there"
+	}
+	if version := text(fields, "protocolVersion"); version == "" {
+		return "initialize must name the protocolVersion being asked for, as a string"
+	}
+	for _, name := range []string{"capabilities", "clientInfo"} {
+		if raw, present := fields[name]; present && shapeOfParams(raw) != paramsByName {
+			return name + " must be an object"
+		}
+	}
+	return ""
 }
 
 // capabilities is what this server actually has.

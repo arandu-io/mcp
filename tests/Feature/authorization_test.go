@@ -153,9 +153,14 @@ func TestTheLocalTransportRefusesWithoutReachingTheHandle(t *testing.T) {
 	server := helpers.SectionsServer(db)
 	ctx, collector := collected(t)
 
+	// The handshake first, because a connection answers nothing real before it
+	// has happened. What is being proved here is what a refusal costs once the
+	// call is reachable, so the call has to be reachable.
 	out := new(strings.Builder)
 	in := strings.NewReader(
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sections"}}` + "\n")
+		`{"jsonrpc":"2.0","id":1,"method":"initialize",` +
+			`"params":{"protocolVersion":"2024-11-05","capabilities":{}}}` + "\n" +
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_sections"}}` + "\n")
 
 	if err := mcp.Local(ctx, server, security.Guest("t1"), in, out); err != nil {
 		t.Fatalf("serving over the pipe: %v", err)

@@ -23,6 +23,135 @@ import (
 // of question: the answer is the same for every input and it only shows up at a
 // scale the fuzzer never reaches, so it is asked here, once, with a big one.
 
+// overAPipe serves the given lines and returns one answer per line that
+// produced one.
+func overAPipe(t *testing.T, lines ...string) []helpers.AnswerShape {
+	t.Helper()
+
+	var out bytes.Buffer
+	if err := mcp.Local(context.Background(), helpers.Everything(), security.Subject{ID: "u1", Tenant: "t1"},
+		strings.NewReader(strings.Join(lines, "\n")+"\n"), &out); err != nil {
+		t.Fatalf("serving the stream failed: %v", err)
+	}
+
+	var answers []helpers.AnswerShape
+	for _, line := range bytes.Split(bytes.TrimSuffix(out.Bytes(), []byte("\n")), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var answer helpers.AnswerShape
+		if err := json.Unmarshal(line, &answer); err != nil {
+			t.Fatalf("an answer is not a response: %v, %s", err, line)
+		}
+		answers = append(answers, answer)
+	}
+	return answers
+}
+
+// theHandshake is a well-formed initialize, as a client sends it.
+const theHandshake = `{"jsonrpc":"2.0","id":1,"method":"initialize",` +
+	`"params":{"protocolVersion":"2024-11-05","capabilities":{},` +
+	`"clientInfo":{"name":"a-client","version":"1.0.0"}}}`
+
+// TestAConnectionAnswersNothingRealBeforeItIsInitialized.
+//
+// The handshake is what tells the two ends which revision they are speaking,
+// and a server that answers tools/call before it has happened has agreed to
+// nothing and acted anyway. The failure it produces is the expensive kind: the
+// call succeeds, so nothing is reported, and the disagreement surfaces later as
+// a result that does not fit -- far from the message that skipped the
+// handshake.
+//
+// A ping is admitted throughout, because a ping is how a client finds out
+// whether anything is there at all, and a notification is admitted because
+// nobody is waiting for an answer to one.
+func TestAConnectionAnswersNothingRealBeforeItIsInitialized(t *testing.T) {
+	answers := overAPipe(t,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		theHandshake,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/list"}`,
+	)
+
+	if len(answers) != 4 {
+		t.Fatalf("four messages were waiting for an answer and %d came back", len(answers))
+	}
+	if answers[0].Error == nil {
+		t.Errorf("tools/list was answered before the handshake: %s", answers[0].Result)
+	} else if answers[0].Error.Code != helpers.CodeInvalidRequest {
+		t.Errorf("a request before the handshake was answered with %d, want %d",
+			answers[0].Error.Code, helpers.CodeInvalidRequest)
+	}
+	if answers[1].Error != nil {
+		t.Errorf("a ping before the handshake was refused: %v", answers[1].Error)
+	}
+	if answers[2].Error != nil {
+		t.Errorf("the handshake itself was refused: %v", answers[2].Error)
+	}
+	if answers[3].Error != nil {
+		t.Errorf("tools/list was refused after the handshake: %v", answers[3].Error)
+	}
+}
+
+// TestOneConnectionIsInitializedOnce.
+//
+// A second initialize on a live connection is a client that lost track of the
+// session, and the two readings of it disagree about everything that came
+// between: to the client the session starts now, and to the server it started
+// earlier and has answers outstanding. Refusing it says which of the two
+// happened while there is still one connection to say it about.
+func TestOneConnectionIsInitializedOnce(t *testing.T) {
+	answers := overAPipe(t, theHandshake,
+		`{"jsonrpc":"2.0","id":2,"method":"initialize",`+
+			`"params":{"protocolVersion":"2024-11-05","capabilities":{}}}`)
+
+	if len(answers) != 2 {
+		t.Fatalf("two messages were waiting for an answer and %d came back", len(answers))
+	}
+	if answers[0].Error != nil {
+		t.Fatalf("the handshake was refused: %v", answers[0].Error)
+	}
+	if answers[1].Error == nil {
+		t.Fatalf("a second initialize on one connection was accepted: %s", answers[1].Result)
+	}
+	if answers[1].Error.Code != helpers.CodeInvalidRequest {
+		t.Errorf("a second initialize was answered with %d, want %d",
+			answers[1].Error.Code, helpers.CodeInvalidRequest)
+	}
+}
+
+// TestAHandshakeIsOneConnectionsAndNotTheServers.
+//
+// The state belongs to the connection. A single flag on the Server would let
+// one client's handshake unlock the session of the next, which over stdio is
+// invisible -- there is only ever one -- and over HTTP is every client sharing
+// whatever the first one did.
+func TestAHandshakeIsOneConnectionsAndNotTheServers(t *testing.T) {
+	server := helpers.Everything()
+	who := security.Subject{ID: "u1", Tenant: "t1"}
+
+	var first bytes.Buffer
+	if err := mcp.Local(context.Background(), server, who,
+		strings.NewReader(theHandshake+"\n"), &first); err != nil {
+		t.Fatalf("serving the first connection failed: %v", err)
+	}
+
+	var second bytes.Buffer
+	if err := mcp.Local(context.Background(), server, who,
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &second); err != nil {
+		t.Fatalf("serving the second connection failed: %v", err)
+	}
+
+	var answer helpers.AnswerShape
+	if err := json.Unmarshal(bytes.TrimSpace(second.Bytes()), &answer); err != nil {
+		t.Fatalf("the second connection answered something that is not a response: %v, %s", err, second.Bytes())
+	}
+	if answer.Error == nil {
+		t.Fatalf("a second connection was served as though it had shaken hands: %s", second.Bytes())
+	}
+}
+
 // TestALineIsNotReadIntoUnboundedMemory.
 //
 // The peer decides when to send a newline. If nothing bounds the wait, the peer

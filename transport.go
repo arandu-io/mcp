@@ -95,6 +95,11 @@ func Local(ctx context.Context, s *Server, subject security.Subject, in io.Reade
 		return err
 	}
 
+	// One connection, one handshake. The state is held here rather than on the
+	// Server because the Server answers every client that reaches it, and a
+	// flag there would let one client's initialize open the next one's session.
+	state := &lifecycle{}
+
 	reader := bufio.NewReader(in)
 	for {
 		select {
@@ -115,7 +120,7 @@ func Local(ctx context.Context, s *Server, subject security.Subject, in io.Reade
 			// into an answer -- which is a stream of newlines turning into as
 			// much output as the other end cares to ask for.
 		default:
-			if answer := s.Handle(ctx, subject, line); answer != nil {
+			if answer := s.handle(ctx, subject, line, state); answer != nil {
 				if _, werr := fmt.Fprintf(out, "%s\n", answer); werr != nil {
 					return werr
 				}
