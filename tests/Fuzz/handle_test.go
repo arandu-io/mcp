@@ -1,6 +1,7 @@
 package fuzz
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"reflect"
@@ -43,6 +44,11 @@ func FuzzHandle(f *testing.F) {
 		`{"jsonrpc":"2.0","method":"ping"}`,
 		`{"jsonrpc":"2.0","id":1,"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1.5,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1e2,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":-7,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":"","method":"ping"}`,
+		`{"jsonrpc":"2.0","id":20000000000000000000000000000000000000000,"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":1,"method":5}`,
 		`{"jsonrpc":"2.0","id":1,"result":{}}`,
@@ -128,7 +134,14 @@ func FuzzHandle(f *testing.F) {
 			}
 		}
 
-		if hasID && !helpers.SameJSON(out.ID, id) && !helpers.SameJSON(out.ID, []byte("null")) {
+		// Byte for byte first, and only then by value. An id larger than a
+		// float64 holds is one this server carries and the comparison below
+		// cannot read: decoding it into an any fails, so SameJSON answers false
+		// about two identical ids and the failure names the one thing that was
+		// right. What the server promises here is an echo, and an echo is
+		// exactly what bytes compare.
+		echoed := bytes.Equal(bytes.TrimSpace(out.ID), bytes.TrimSpace(id))
+		if hasID && !echoed && !helpers.SameJSON(out.ID, id) && !helpers.SameJSON(out.ID, []byte("null")) {
 			t.Fatalf("the answer carries an id the request did not send: %s for %q", answer, body)
 		}
 

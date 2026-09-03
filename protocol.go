@@ -110,27 +110,57 @@ func text(fields map[string]json.RawMessage, name string) string {
 	return s
 }
 
-// isID reports whether a member can serve as a request id, which the protocol
-// allows to be a string, a number or null and nothing else.
+// isID reports whether a member can serve as a request id, which this revision
+// of the protocol allows to be a string or an integer and nothing else.
+//
+// Null is refused, and it is the one worth stating: base JSON-RPC allows it and
+// this revision removes it. A client that sends null is not sending a
+// notification -- it is waiting for an answer, and it named the call nothing to
+// key that answer on. Answering it as though it were an ordinary request hands
+// back something that matches no call, and reading it as a notification leaves
+// the client waiting until it gives up.
 //
 // An absent member is allowed and is not a bad id: a message without one is a
 // notification, which is a different thing from a request that named an id this
 // server cannot carry.
-//
-// The number is read as a json.Number rather than into a float, because one
-// larger than a float holds is still a number. Reading it into a float fails,
-// and refusing it would answer a well-formed message with a complaint about the
-// one member that was fine.
+// The shape decides which of the two it is before anything decodes it, and
+// that order is not a style: decoding null into a string succeeds and leaves
+// the string empty, so a check that asked "does this read as a string" would
+// answer yes about the one value being refused.
 func isID(raw json.RawMessage) bool {
-	if len(raw) == 0 || string(raw) == "null" {
+	value := bytes.TrimSpace(raw)
+	if len(value) == 0 {
 		return true
 	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return true
+	if value[0] == '"' {
+		var s string
+		return json.Unmarshal(value, &s) == nil
 	}
-	var n json.Number
-	return json.Unmarshal(raw, &n) == nil
+	return isInteger(value)
+}
+
+// isInteger reports whether a member is a JSON number written as an integer.
+//
+// The digits are read rather than the value, because an id larger than any
+// number this program holds is still an id: it is echoed back byte for byte and
+// nothing here ever counts with it. Reading it into a float would refuse a
+// well-formed message over the one member that was fine, and reading it into an
+// int64 would refuse it a little later.
+//
+// Reading the digits is also what refuses the fraction and the exponent forms.
+// Both are numbers and neither is an integer, and there is no integer this
+// server could echo for one that is the id that was sent.
+func isInteger(raw json.RawMessage) bool {
+	digits := bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("-"))
+	if len(digits) == 0 {
+		return false
+	}
+	for _, b := range digits {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // isNotification reports whether a method name belongs to a message the sender
@@ -253,7 +283,7 @@ func (s *Server) Handle(ctx context.Context, subject security.Subject, body []by
 		// shape the protocol does not carry hands it back something its own
 		// matching has nowhere to key on. The answer names no id, which is what
 		// the protocol asks for when the request's could not be read.
-		return failure(nil, codeInvalidRequest, "the id must be a string, a number or null")
+		return failure(nil, codeInvalidRequest, "the id must be a string or an integer")
 	}
 	if req.JSONRPC != "2.0" {
 		return failure(req.ID, codeInvalidRequest, "this server speaks JSON-RPC 2.0")
