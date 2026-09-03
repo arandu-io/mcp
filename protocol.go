@@ -305,10 +305,10 @@ func (s *Server) Handle(ctx context.Context, subject security.Subject, body []by
 	switch shapeOfParams(req.Params) {
 	case paramsNone, paramsByName:
 	case paramsByPosition:
-		return refuse(codeInvalidRequest,
+		return refuse(codeInvalidParams,
 			"params must be an object: every method here names its parameters, and there is no order to read them in")
 	default:
-		return refuse(codeInvalidRequest, "params must be an object")
+		return refuse(codeInvalidParams, "params must be an object")
 	}
 
 	switch req.Method {
@@ -346,7 +346,7 @@ func (s *Server) Handle(ctx context.Context, subject security.Subject, body []by
 		p := members(req.Params)
 		arguments, ok := argumentsOf(p)
 		if !ok {
-			return refuse(codeInvalidRequest, "arguments must be an object")
+			return refuse(codeInvalidParams, "arguments must be an object")
 		}
 
 		out := s.Call(ctx, subject, text(p, "name"), arguments)
@@ -419,7 +419,7 @@ func (s *Server) Handle(ctx context.Context, subject security.Subject, body []by
 		p := members(req.Params)
 		arguments, ok := argumentsOf(p)
 		if !ok {
-			return refuse(codeInvalidRequest, "arguments must be an object")
+			return refuse(codeInvalidParams, "arguments must be an object")
 		}
 		name := text(p, "name")
 
