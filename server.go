@@ -126,6 +126,36 @@ func (s *Server) Validate() error {
 		}
 	}
 
+	// A prompt is declared the same way and goes wrong the same way. Two with
+	// one name means which of them renders is the order of a slice; two
+	// arguments with one name means the client is told to send a member twice
+	// and only one of them can arrive; an argument with no name is one no call
+	// can carry, listed to the model regardless.
+	prompts := map[string]bool{}
+	for _, p := range s.Prompts {
+		switch {
+		case p.Name() == "":
+			problems = append(problems, "a prompt has no name")
+		case prompts[p.Name()]:
+			problems = append(problems, fmt.Sprintf("two prompts are called %q", p.Name()))
+		default:
+			prompts[p.Name()] = true
+		}
+
+		arguments := map[string]bool{}
+		for _, a := range p.Arguments() {
+			switch {
+			case a.Name == "":
+				problems = append(problems, fmt.Sprintf("%q declares an argument with no name", p.Name()))
+			case arguments[a.Name]:
+				problems = append(problems,
+					fmt.Sprintf("%q declares two arguments called %q", p.Name(), a.Name))
+			default:
+				arguments[a.Name] = true
+			}
+		}
+	}
+
 	uris := map[string]bool{}
 	for _, r := range s.Resources {
 		if r.URI() == "" {
